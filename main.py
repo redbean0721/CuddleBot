@@ -3,11 +3,20 @@ import datetime
 import discord
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from xiaoxue import XiaoxueChat
+
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env")
     token: str
     invite_link: str
+
+    openwebui_url: str = ""
+    openwebui_api_key: str = ""
+    openwebui_model: str = "xiaoxue"
+    chat_max_tokens: int = 3000
+    chat_idle_minutes: int = 60
+    chat_keep_history: bool = True
 
 
 bot = discord.Bot(intents=discord.Intents.all())
@@ -26,6 +35,8 @@ async def hello(ctx: discord.ApplicationContext):
 async def help(ctx: discord.ApplicationContext):
     embed = discord.Embed(title="CuddleBot 的指令列表", description="/about - 顯示關於機器人的訊息\n/ping - 查看機器人ㄉ延遲", color=0xb423ff, timestamp=datetime.datetime.now())
     embed.add_field(name="主要:", value="/help - 指令列表\n/hello - 跟你say Hellow\n/ping - ping我看我ㄉ延遲", inline=False)
+    if bot.get_cog("XiaoxueChat"):
+        embed.add_field(name="小雪:", value="@我 或回覆我的訊息 - 跟小雪聊天\n/clear - 清掉這個頻道的對話記憶", inline=False)
     embed.add_field(name="Music:", value="目前停用此功能", inline=False)
     embed.add_field(name="歡迎加入支援群組", value=settings.invite_link, inline=False)
     embed.set_footer(text="Made with ❤")
@@ -79,4 +90,8 @@ async def on_raw_reaction_remove(payload: discord.RawReactionActionEvent):
 
 if __name__ == "__main__":
     settings = Settings()
+    if settings.openwebui_url and settings.openwebui_api_key:
+        bot.add_cog(XiaoxueChat(bot, settings))
+    else:
+        print("沒有設定 OPENWEBUI_URL 或 OPENWEBUI_API_KEY，小雪聊天不會開啟")
     bot.run(settings.token)
