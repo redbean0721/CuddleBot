@@ -14,7 +14,7 @@ class Settings(BaseSettings):
     openwebui_url: str = ""
     openwebui_api_key: str = ""
     openwebui_model: str = "xiaoxue"
-    chat_max_tokens: int = 3000
+    chat_max_tokens: int = 4500
     chat_idle_minutes: int = 60
     chat_keep_history: bool = True
 

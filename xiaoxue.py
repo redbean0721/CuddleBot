@@ -20,7 +20,8 @@ from opencc import OpenCC
 from files import MAX_CHARS, BadFile, find_files, load_files
 from images import BadImage, find_images, load_images
 
-KEEP_TURNS = 3       # 換新聊天時帶過去的輪數
+KEEP_TURNS = 10      # 換新聊天時最多帶過去幾輪
+KEEP_CHARS = 2000    # 帶過去的問答最多幾個字（不含檔案），每輪很長時就少帶幾輪
 MAX_CONTEXT = 5500   # 帶檔案時對話最多到幾個 token；模型上限 8192，要留位置給搜尋結果和她的回答
 MAX_TURNS = 25       # Open WebUI 沒回報 token 數時，改用輪數限制
 MAX_WAITING = 5      # 最多幾句在排隊（含正在回答的），超過就請對方等等
@@ -109,6 +110,7 @@ class Turn:
     question: str
     answer: str
     files: str = ""  # 附的檔案內容
+    images: list[str] = field(default_factory=list)  # data URL
 
 
 @dataclass
@@ -117,8 +119,21 @@ class Session:
     last_id: str  # 她上一句的訊息 ID，下一句要接在這後面
     turns: list[Turn] = field(default_factory=list)
     tokens: int = 0
-    has_attachments: bool = False  # 這個聊天裡有圖片或檔案，之後的追問也可能在講它們
     used_at: float = field(default_factory=time.monotonic)
+
+
+def carry_over(turns: list[Turn], new: Turn) -> list[Turn]:
+    """挑出要帶到新聊天的最後幾輪。圖片和檔案各只帶最近一次的，這句又附了新的就不帶舊的。"""
+    kept, chars = [], 0
+    need_files, need_images = not new.files, not new.images
+    for turn in reversed(turns[-KEEP_TURNS:]):
+        chars += len(turn.question) + len(turn.answer)
+        if kept and chars > KEEP_CHARS:
+            break
+        kept.append(replace(turn, files=turn.files if need_files else "", images=turn.images if need_images else []))
+        need_files = need_files and not turn.files
+        need_images = need_images and not turn.images
+    return kept[::-1]
 
 
 class XiaoxueChat(discord.Cog):
@@ -234,6 +249,7 @@ class XiaoxueChat(discord.Cog):
     async def ask(self, channel_id: int, title: str, text: str, images: list[str] | None = None, files: str = "") -> str:
         """問一句，回傳她的回答。images 是 data URL，files 是檔案內容。呼叫前要先拿到 self.lock。"""
         async with self._http() as http:
+            turn = Turn(text, "", files, images or [])
             old = self.sessions.get(channel_id)
             if old and self._is_idle(old):
                 await self._forget(http, channel_id)
@@ -241,7 +257,7 @@ class XiaoxueChat(discord.Cog):
 
             if old and self._has_room(old, files):
                 try:
-                    return await self._continue_chat(http, old, Turn(text, "", files), images)
+                    return await self._continue_chat(http, old, turn)
                 except TooLong:
                     log.info("對話太長，換新聊天")
                 except aiohttp.ClientResponseError as e:
@@ -249,8 +265,14 @@ class XiaoxueChat(discord.Cog):
                         raise
                     log.warning("接不上原本的聊天（%s），可能在網頁上被刪了，改開新的", e.status)
 
-            turns = old.turns[-KEEP_TURNS:] if old else []
-            session, answer = await self._new_chat(http, title, turns, Turn(text, "", files), images)
+            turns = carry_over(old.turns, turn) if old else []
+            try:
+                session, answer = await self._new_chat(http, title, turns, turn)
+            except TooLong:
+                if not turns:
+                    raise
+                log.info("帶著舊對話還是太長，改成不帶")
+                session, answer = await self._new_chat(http, title, [], turn)
             if old:
                 await self._forget(http, channel_id)
             self.sessions[channel_id] = session
@@ -278,22 +300,19 @@ class XiaoxueChat(discord.Cog):
         except (aiohttp.ClientError, TimeoutError) as e:
             log.warning("刪除 Open WebUI 聊天 %s 失敗：%s", session.chat_id, e)
 
-    async def _continue_chat(self, http: aiohttp.ClientSession, session: Session, turn: Turn, images: list[str] | None) -> str:
-        user = self._user_message(turn, session.last_id, images)
+    async def _continue_chat(self, http: aiohttp.ClientSession, session: Session, turn: Turn) -> str:
+        user = self._user_message(turn, session.last_id)
         return await self._complete(http, session, turn, user, str(uuid.uuid4()), parent_id=session.last_id)
 
-    async def _new_chat(self, http: aiohttp.ClientSession, title: str, turns: list[Turn], turn: Turn,
-                        images: list[str] | None) -> tuple[Session, str]:
+    async def _new_chat(self, http: aiohttp.ClientSession, title: str, turns: list[Turn], turn: Turn) -> tuple[Session, str]:
         messages: dict[str, dict] = {}
         last_id = None
-        latest = None if turn.files else next((t for t in reversed(turns) if t.files), None)
-        turns = [t if t is latest else replace(t, files="") for t in turns]  # 只帶最近一次的檔案，免得太長
         for t in turns:
             user = self._user_message(t, last_id)
             reply = self._assistant_message(t.answer, user["id"], done=True)
             last_id = reply["id"]
             messages |= {user["id"]: user, reply["id"]: reply}
-        user = self._user_message(turn, last_id, images)
+        user = self._user_message(turn, last_id)
         reply = self._assistant_message("", user["id"], done=False)
         messages |= {user["id"]: user, reply["id"]: reply}
         for m in messages.values():
@@ -347,22 +366,21 @@ class XiaoxueChat(discord.Cog):
             raise RuntimeError(f"Open WebUI 沒有給出回答：{reply.get('error')}")
 
         answer = clean_reply(reply["content"], turn.question)
-        has_attachments = session.has_attachments or "files" in user or any(t.files for t in [*session.turns, turn])
+        has_attachments = any(t.files or t.images for t in [*session.turns, turn])  # 追問也可能在講之前的圖片或檔案
         check_reply(answer, strict=has_attachments)  # 擋下的跟失敗一樣，不會留在之後的對話裡
         usage = reply.get("usage") or {}
         session.last_id = reply_id
-        session.has_attachments = has_attachments
         session.turns.append(replace(turn, answer=answer))
         session.tokens = (usage.get("prompt_tokens") or 0) + (usage.get("completion_tokens") or 0)
         session.used_at = time.monotonic()
         return answer
 
-    def _user_message(self, turn: Turn, parent_id: str | None, images: list[str] | None = None) -> dict:
+    def _user_message(self, turn: Turn, parent_id: str | None) -> dict:
         content = f"{turn.question}\n\n{turn.files}" if turn.files else turn.question
         message = {"id": str(uuid.uuid4()), "parentId": parent_id, "childrenIds": [], "role": "user",
                    "content": content, "timestamp": int(time.time()), "models": [self.model]}
-        if images:
-            message["files"] = [{"type": "image", "url": url} for url in images]
+        if turn.images:
+            message["files"] = [{"type": "image", "url": url} for url in turn.images]
         return message
 
     def _assistant_message(self, content: str, parent_id: str, done: bool) -> dict:
