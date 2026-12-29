@@ -16,6 +16,8 @@ import discord
 from discord.ext import tasks
 from opencc import OpenCC
 
+from images import BadImage, find_images, load_images
+
 KEEP_TURNS = 3       # 換新聊天時帶過去的輪數
 MAX_TURNS = 25       # Open WebUI 沒回報 token 數時，改用輪數限制
 MAX_WAITING = 5      # 最多幾句在排隊（含正在回答的），超過就請對方等等
@@ -31,6 +33,8 @@ NSFW = re.compile(
     r"|(?<!理)(?<!感)性交(?!流|往|友|談|通|換|代|給|接)|口交(?!通|流|代|接|叉|界|換|給|涉|錯|會)|nsfw|hentai|porn",
     re.IGNORECASE,
 )
+# 有圖片時，她描述圖片的回答多檢查這些字（圖片本身不會檢查，只看她怎麼說）
+NSFW_IMAGE = re.compile(r"裸體|全裸|半裸|裸露|露點|一絲不掛|沒穿衣服|乳頭|乳房|乳溝|下體|私密部位|生殖器|性器|陰莖|陰部|陰道|性行為|性感|情趣")
 NSFW_REPLIES = [
     "不可以色色！！喵！",
     "雜魚腦袋裡都裝這些喵？去喝水冷靜一下。",
@@ -83,8 +87,8 @@ class Blocked(Exception):
     """她的回答不適合送出，改用這個例外帶的句子回覆。"""
 
 
-def check_reply(text: str):
-    if NSFW.search(text):
+def check_reply(text: str, has_images: bool):
+    if NSFW.search(text) or (has_images and NSFW_IMAGE.search(text)):
         raise Blocked(random.choice(NSFW_REPLIES))
     if UNDERAGE.search(text):
         raise Blocked(UNDERAGE_REPLY)
@@ -96,6 +100,7 @@ class Session:
     last_id: str  # 她上一句的訊息 ID，下一句要接在這後面
     turns: list[tuple[str, str]] = field(default_factory=list)
     tokens: int = 0
+    has_images: bool = False  # 這個聊天裡有圖片，之後的追問也可能在描述圖片
     used_at: float = field(default_factory=time.monotonic)
 
 
@@ -124,7 +129,10 @@ class XiaoxueChat(discord.Cog):
         if message.author.bot or not self._is_for_me(message):
             return
         text = self._message_text(message)
-        if not text:
+        images = find_images(message)
+        if not images and (replied := self._replied_to(message)):
+            images = find_images(replied)  # 回覆別人的圖片並標記她
+        if not text and not images:
             await self._respond(message, "找我有什麼事喵？")
             return
         if NSFW.search(text):
@@ -136,10 +144,16 @@ class XiaoxueChat(discord.Cog):
 
         self.waiting += 1
         try:
-            async with message.channel.typing(), self.lock:
-                answer = await self.ask(message.channel.id, self._title(message), remove_pings(f"{message.author.display_name}：{text}"))
+            async with message.channel.typing():
+                pictures = await load_images(images)  # 排隊時就先下載縮圖，不佔用她回答的時間
+                question = remove_pings(f"{message.author.display_name}：{text or '你看這張圖'}")
+                async with self.lock:
+                    answer = await self.ask(message.channel.id, self._title(message), question, pictures)
         except Blocked as e:
             answer = str(e)
+        except BadImage as e:
+            log.warning("看不了圖片：%s", e)
+            answer = "這張圖我打不開喵，換一張試試？"
         except Exception:
             log.exception("小雪回答失敗")
             answer = "我的腦袋突然打結了喵…等一下再問我一次。"
@@ -164,8 +178,13 @@ class XiaoxueChat(discord.Cog):
     def _is_for_me(self, message: discord.Message) -> bool:
         if self.bot.user in message.mentions:
             return True
+        replied = self._replied_to(message)
+        return replied is not None and replied.author == self.bot.user
+
+    @staticmethod
+    def _replied_to(message: discord.Message) -> discord.Message | None:
         replied = message.reference and message.reference.resolved
-        return isinstance(replied, discord.Message) and replied.author == self.bot.user
+        return replied if isinstance(replied, discord.Message) else None
 
     def _message_text(self, message: discord.Message) -> str:
         me = message.guild.me if message.guild else self.bot.user
@@ -185,8 +204,8 @@ class XiaoxueChat(discord.Cog):
 
     # 對話
 
-    async def ask(self, channel_id: int, title: str, text: str) -> str:
-        """問一句，回傳她的回答。呼叫前要先拿到 self.lock。"""
+    async def ask(self, channel_id: int, title: str, text: str, images: list[str] | None = None) -> str:
+        """問一句，回傳她的回答。images 是 data URL。呼叫前要先拿到 self.lock。"""
         async with self._http() as http:
             old = self.sessions.get(channel_id)
             if old and self._is_idle(old):
@@ -195,14 +214,14 @@ class XiaoxueChat(discord.Cog):
 
             if old and old.tokens < self.max_tokens and len(old.turns) < MAX_TURNS:
                 try:
-                    return await self._continue_chat(http, old, text)
+                    return await self._continue_chat(http, old, text, images)
                 except aiohttp.ClientResponseError as e:
                     if e.status not in (400, 401, 403, 404):
                         raise
                     log.warning("接不上原本的聊天（%s），可能在網頁上被刪了，改開新的", e.status)
 
             turns = old.turns[-KEEP_TURNS:] if old else []
-            session, answer = await self._new_chat(http, title, turns, text)
+            session, answer = await self._new_chat(http, title, turns, text, images)
             if old:
                 await self._forget(http, channel_id)
             self.sessions[channel_id] = session
@@ -223,11 +242,12 @@ class XiaoxueChat(discord.Cog):
         except (aiohttp.ClientError, TimeoutError) as e:
             log.warning("刪除 Open WebUI 聊天 %s 失敗：%s", session.chat_id, e)
 
-    async def _continue_chat(self, http: aiohttp.ClientSession, session: Session, text: str) -> str:
-        user = self._user_message(text, session.last_id)
+    async def _continue_chat(self, http: aiohttp.ClientSession, session: Session, text: str, images: list[str] | None) -> str:
+        user = self._user_message(text, session.last_id, images)
         return await self._complete(http, session, user, str(uuid.uuid4()), parent_id=session.last_id)
 
-    async def _new_chat(self, http: aiohttp.ClientSession, title: str, turns: list[tuple[str, str]], text: str) -> tuple[Session, str]:
+    async def _new_chat(self, http: aiohttp.ClientSession, title: str, turns: list[tuple[str, str]], text: str,
+                        images: list[str] | None) -> tuple[Session, str]:
         messages: dict[str, dict] = {}
         last_id = None
         for question, answer in turns:
@@ -235,7 +255,7 @@ class XiaoxueChat(discord.Cog):
             reply = self._assistant_message(answer, user["id"], done=True)
             last_id = reply["id"]
             messages |= {user["id"]: user, reply["id"]: reply}
-        user = self._user_message(text, last_id)
+        user = self._user_message(text, last_id, images)
         reply = self._assistant_message("", user["id"], done=False)
         messages |= {user["id"]: user, reply["id"]: reply}
         for m in messages.values():
@@ -286,17 +306,21 @@ class XiaoxueChat(discord.Cog):
             raise RuntimeError(f"Open WebUI 沒有給出回答：{reply.get('error')}")
 
         answer = clean_reply(reply["content"])
-        check_reply(answer)  # 擋下的跟失敗一樣，不會留在之後的對話裡
+        check_reply(answer, session.has_images or "files" in user)  # 擋下的跟失敗一樣，不會留在之後的對話裡
         usage = reply.get("usage") or {}
         session.last_id = reply_id
+        session.has_images = session.has_images or "files" in user
         session.turns.append((user["content"], answer))
         session.tokens = (usage.get("prompt_tokens") or 0) + (usage.get("completion_tokens") or 0)
         session.used_at = time.monotonic()
         return answer
 
-    def _user_message(self, content: str, parent_id: str | None) -> dict:
-        return {"id": str(uuid.uuid4()), "parentId": parent_id, "childrenIds": [], "role": "user",
-                "content": content, "timestamp": int(time.time()), "models": [self.model]}
+    def _user_message(self, content: str, parent_id: str | None, images: list[str] | None = None) -> dict:
+        message = {"id": str(uuid.uuid4()), "parentId": parent_id, "childrenIds": [], "role": "user",
+                   "content": content, "timestamp": int(time.time()), "models": [self.model]}
+        if images:
+            message["files"] = [{"type": "image", "url": url} for url in images]
+        return message
 
     def _assistant_message(self, content: str, parent_id: str, done: bool) -> dict:
         return {"id": str(uuid.uuid4()), "parentId": parent_id, "childrenIds": [], "role": "assistant",
