@@ -36,7 +36,7 @@ async def help(ctx: discord.ApplicationContext):
     embed = discord.Embed(title="CuddleBot 的指令列表", description="/about - 顯示關於機器人的訊息\n/ping - 查看機器人ㄉ延遲", color=0xb423ff, timestamp=datetime.datetime.now())
     embed.add_field(name="主要:", value="/help - 指令列表\n/hello - 跟你say Hellow\n/ping - ping我看我ㄉ延遲", inline=False)
     if bot.get_cog("XiaoxueChat"):
-        embed.add_field(name="小雪:", value="@我 或回覆我的訊息 - 跟小雪聊天，也可以傳圖片\n/clear - 清掉這個頻道的對話記憶", inline=False)
+        embed.add_field(name="小雪:", value="@我 或回覆我的訊息 - 跟小雪聊天，也可以傳圖片和檔案\n/clear - 清掉這個頻道的對話記憶", inline=False)
     embed.add_field(name="Music:", value="目前停用此功能", inline=False)
     embed.add_field(name="歡迎加入支援群組", value=settings.invite_link, inline=False)
     embed.set_footer(text="Made with ❤")
